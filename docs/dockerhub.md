@@ -234,7 +234,7 @@ Per-host export also available from the proxy-host edit page.
 
 ## 🛡️ Other features at a glance
 
-- **OIDC / SSO login** *(v2.52)* — sign in through an external identity provider (Authelia, Authentik, Keycloak, Google, …) alongside local password + TOTP, with verified-email matching and opt-in auto-provisioning
+- **OIDC / SSO login** *(v2.52)* — sign in through an external identity provider (Authelia, Authentik, Keycloak, Google, …) alongside local password + TOTP, with verified-email matching and opt-in auto-provisioning. Every SSO sign-in, existing accounts included, requires a non-empty `email` and boolean `email_verified: true` — providers that don't send `email_verified` (e.g. Microsoft Entra ID) are not supported yet
 - **Scheduled off-host backups** *(v2.52)* — automatic SQLite snapshots to a directory on an interval, keeping the newest N, plus a **Back up now** button; point it at a mounted volume to keep copies off the host
 - **Per-host rate limiting** *(v2.51)* — cap a host at *N requests per M seconds, per client IP* (429 on excess), via the `caddy-ratelimit` module built into `Dockerfile.caddy`
 - **Per-host HTTP Basic Auth** *(v2.52.6)* — bcrypt-hashed accounts enforced by Caddy as the last gate before the upstream
@@ -342,6 +342,7 @@ Every refresh is gated on a human review before it is published, and a rebuild t
 | `CADDYUI_LISTEN` | `:8080` | HTTP listen address |
 | `CADDYUI_INGEST_LISTEN` | `:9019` | Structured Caddy log ingest for analytics, certificate lifecycle, and temporary runtime streams (empty string disables all three) |
 | `CADDYFILE_PATH` | `/etc/caddy/Caddyfile` | Optional — path to a Caddyfile mounted into the CaddyUI container. Its `(name) { ... }` snippet definitions are auto-loaded so `import <name>` works in Advanced routes, Caddyfile paste import, and a proxy host's Advanced config; site blocks and global options in it are never used |
+| `CADDYFILE_TENANT_SNIPPETS` | *(seeded once)* | Optional — which `CADDYFILE_PATH` snippets non-admin accounts may `import`: names separated by commas or spaces, `*` for all, `none` for none. When unset, the first start of v2.68.18 or later shares exactly the snippets non-admin accounts' routes already import, and keeps that list; administrators can always import every snippet |
 | `CADDYUI_PUBLIC_URL` | (none) | Externally visible origin, e.g. `https://caddyui.example.com`. Used for the links in password-reset and invitation emails; without it the link is built from the request's `Host` header |
 | `CADDY_ADMIN_USER` / `CADDY_ADMIN_PASS` | (none) | Optional HTTP basic auth for Caddy's admin endpoint when proxied |
 

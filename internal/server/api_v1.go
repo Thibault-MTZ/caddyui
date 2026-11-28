@@ -322,6 +322,10 @@ func (s *Server) apiV1CreateProxyHost(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, fmt.Sprintf("domain %q is already in use by another proxy or redirect on this server", conflict))
 		return
 	}
+	if msg := s.tenantDomainClaimProblem(cu, serverID, claimProxy, 0, ph.DomainList()); msg != "" {
+		writeJSONError(w, http.StatusConflict, msg)
+		return
+	}
 	newID, err := models.CreateProxyHost(s.DB, serverID, ownerID, ph)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -485,6 +489,10 @@ func (s *Server) apiV1UpdateProxyHost(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, fmt.Sprintf("domain %q is already in use by another proxy or redirect on this server", conflict))
 		return
 	}
+	if msg := s.tenantDomainClaimProblem(cu, existing.ServerID, claimProxy, existing.ID, existing.DomainList()); msg != "" {
+		writeJSONError(w, http.StatusConflict, msg)
+		return
+	}
 	if err := models.UpdateProxyHost(s.DB, existing); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -544,6 +552,12 @@ func (s *Server) apiV1ToggleProxyHost(w http.ResponseWriter, r *http.Request) {
 	if !s.canManageOwned(s.currentUser(r), ph.OwnerID) {
 		writeJSONError(w, http.StatusForbidden, "forbidden")
 		return
+	}
+	if !ph.Enabled {
+		if msg := s.tenantDomainClaimProblem(s.currentUser(r), ph.ServerID, claimProxy, ph.ID, ph.DomainList()); msg != "" {
+			writeJSONError(w, http.StatusConflict, msg)
+			return
+		}
 	}
 	ph.Enabled = !ph.Enabled
 	if err := models.UpdateProxyHost(s.DB, ph); err != nil {
@@ -705,6 +719,10 @@ func (s *Server) apiV1CreateRedirectionHost(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusConflict, fmt.Sprintf("domain %q is already in use by another proxy or redirect on this server", conflict))
 		return
 	}
+	if msg := s.tenantDomainClaimProblem(cu, serverID, claimRedirect, 0, rh.DomainList()); msg != "" {
+		writeJSONError(w, http.StatusConflict, msg)
+		return
+	}
 	newID, err := models.CreateRedirectionHost(s.DB, serverID, ownerID, rh)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -778,11 +796,20 @@ func (s *Server) apiV1UpdateRedirectionHost(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
-	if conflict, err := models.DomainsConflict(s.DB, s.currentServerID(r), existing.DomainList(), 0, existing.ID); err != nil {
+	rhServer, err := s.claimServerID(claimRedirect, existing.ID, s.currentServerID(r))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not validate domains: "+err.Error())
+		return
+	}
+	if conflict, err := models.DomainsConflict(s.DB, rhServer, existing.DomainList(), 0, existing.ID); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "could not validate domains: "+err.Error())
 		return
 	} else if conflict != "" {
 		writeJSONError(w, http.StatusConflict, fmt.Sprintf("domain %q is already in use by another proxy or redirect on this server", conflict))
+		return
+	}
+	if msg := s.tenantDomainClaimProblem(s.currentUser(r), rhServer, claimRedirect, existing.ID, existing.DomainList()); msg != "" {
+		writeJSONError(w, http.StatusConflict, msg)
 		return
 	}
 	if err := models.UpdateRedirectionHost(s.DB, existing); err != nil {
@@ -840,6 +867,12 @@ func (s *Server) apiV1ToggleRedirectionHost(w http.ResponseWriter, r *http.Reque
 	if !s.canManageOwned(s.currentUser(r), existing.OwnerID) {
 		writeJSONError(w, http.StatusForbidden, "forbidden")
 		return
+	}
+	if !existing.Enabled {
+		if msg := s.tenantDomainClaimProblem(s.currentUser(r), 0, claimRedirect, existing.ID, existing.DomainList()); msg != "" {
+			writeJSONError(w, http.StatusConflict, msg)
+			return
+		}
 	}
 	enabled, err := models.ToggleRedirectionHost(s.DB, id)
 	if err != nil {
@@ -910,6 +943,29 @@ func (s *Server) apiV1GetRawRoute(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rawRouteToAPIMap(rr))
 }
 
+// GET /api/v1/raw-routes/{id}/held-json — administrators only (issue #184
+// round 13). The routes the upgrade migration took off a non-admin's
+// Advanced route it held: they may hold whatever an `import` read up to
+// v2.68.16, so they are never shown to the owner. An administrator can
+// review them and restore them with PUT /api/v1/raw-routes/{id}.
+func (s *Server) apiV1HeldRawRouteJSON(w http.ResponseWriter, r *http.Request) {
+	if !isAdminUser(s.currentUser(r)) {
+		writeJSONError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	held, err := models.GetRawRouteHeldJSON(s.DB, id)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "held_json": held})
+}
+
 // POST /api/v1/raw-routes
 func (s *Server) apiV1CreateRawRoute(w http.ResponseWriter, r *http.Request) {
 	cu := s.currentUser(r)
@@ -931,8 +987,8 @@ func (s *Server) apiV1CreateRawRoute(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
-	if inp.JSONData == "" {
-		writeJSONError(w, http.StatusBadRequest, "json_data is required")
+	if inp.JSONData == "" && strings.TrimSpace(inp.CaddyfileSrc) == "" {
+		writeJSONError(w, http.StatusBadRequest, "json_data or caddyfile_src is required")
 		return
 	}
 	rr := &models.RawRoute{
@@ -941,12 +997,23 @@ func (s *Server) apiV1CreateRawRoute(w http.ResponseWriter, r *http.Request) {
 		ForceSSL: inp.ForceSSL, BlockCommonExploits: inp.BlockCommonExploits,
 		Listen: models.NormalizeRawRouteListen(models.ParseRawRouteListenInput(inp.Listen)), // v2.36.1 (issue #64)
 	}
+	// Issue #184 review: as in the form, caddyfile_src is authoritative —
+	// json_data is derived from it through Caddy, so the stored pair always
+	// agree and the tenant checks below see the routes the text produces.
+	if msg := s.deriveRawRouteJSON(r, rr); msg != "" {
+		writeJSONError(w, http.StatusBadRequest, msg)
+		return
+	}
 	serverID := s.currentServerID(r)
 	ownerID := int64(0)
 	if !cu.IsAdmin {
 		ownerID = cu.ID
 	}
 	if msg := s.validateRawRouteForUser(cu, rr); msg != "" { // v2.57.1
+		writeJSONError(w, http.StatusBadRequest, msg)
+		return
+	}
+	if msg := s.tenantRawRouteClaimProblem(cu, serverID, rr); msg != "" { // see tenant_host_claims.go
 		writeJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
@@ -994,14 +1061,23 @@ func (s *Server) apiV1UpdateRawRoute(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
+	storedJSON := existing.JSONData
 	if inp.Label != "" {
 		existing.Label = inp.Label
 	}
-	if inp.JSONData != "" {
-		existing.JSONData = inp.JSONData
-	}
-	if inp.CaddyfileSrc != "" {
+	// Issue #184 review: new Caddyfile text re-derives json_data (a text-only
+	// change can no longer leave the two disagreeing); new json_data without
+	// text drops the old text, which no longer describes the route.
+	switch {
+	case inp.CaddyfileSrc != "":
 		existing.CaddyfileSrc = inp.CaddyfileSrc
+		if msg := s.deriveRawRouteJSON(r, existing); msg != "" {
+			writeJSONError(w, http.StatusBadRequest, msg)
+			return
+		}
+	case inp.JSONData != "":
+		existing.JSONData = inp.JSONData
+		existing.CaddyfileSrc = ""
 	}
 	existing.Enabled = inp.Enabled
 	existing.ForceSSL = inp.ForceSSL
@@ -1013,9 +1089,18 @@ func (s *Server) apiV1UpdateRawRoute(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
+	if msg := s.tenantRawRouteClaimProblem(s.currentUser(r), s.currentServerID(r), existing); msg != "" { // see tenant_host_claims.go
+		writeJSONError(w, http.StatusBadRequest, msg)
+		return
+	}
 	if err := models.UpdateRawRoute(s.DB, existing); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	// Issue #184 round 12: text adapted by this save, or JSON other than
+	// what was stored, leaves the upgrade migration nothing to do.
+	if inp.CaddyfileSrc != "" || (inp.JSONData != "" && !jsonEqual(inp.JSONData, storedJSON)) {
+		s.rawRouteMigrationSaved(id)
 	}
 	_ = models.LogActivity(s.DB, s.currentServerID(r), s.currentUserEmail(r), "rawroute_update", fmt.Sprintf("rr:%d", id), existing.Label, true)
 	s.trySyncCaddy(s.currentServerID(r), false)
@@ -1317,4 +1402,33 @@ func (s *Server) apiV1DeleteCertificate(w http.ResponseWriter, r *http.Request) 
 	}
 	_ = models.LogActivity(s.DB, s.currentServerID(r), s.currentUserEmail(r), "cert_delete", fmt.Sprintf("cert:%d", id), "", true)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+// deriveRawRouteJSON replaces rr.JSONData and rr.Listen with what Caddy
+// adapts rr.CaddyfileSrc to. A route without Caddyfile text is left alone.
+// The derived listen set is authoritative: text on the standard ports
+// clears a custom listen set, so the route never serves on a port its text
+// does not name. Returns an error message for the client, or "".
+func (s *Server) deriveRawRouteJSON(r *http.Request, rr *models.RawRoute) string {
+	src := strings.TrimSpace(rr.CaddyfileSrc)
+	if src == "" {
+		return ""
+	}
+	tenant := !isAdminUser(s.currentUser(r))
+	if why := s.tenantRawRouteTextProblem(src); why != "" && tenant {
+		return why
+	}
+	jsonData, listen, result, err := s.adaptRawRouteCaddyfileResult(s.caddyForRequest(r), src)
+	if err != nil {
+		return "Caddyfile rejected by Caddy: " + err.Error()
+	}
+	if tenant {
+		if why := s.tenantRawRouteAdaptedProblem(jsonData, listen, result); why != "" {
+			return why
+		}
+	}
+	rr.CaddyfileSrc = src
+	rr.JSONData = jsonData
+	rr.Listen = listen
+	return ""
 }

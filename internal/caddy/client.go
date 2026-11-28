@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -49,6 +50,15 @@ type Client struct {
 	// substitutes {$ENV} while adapting and its errors echo parsed text — so the
 	// text has to be refused BEFORE adapting, not inspected afterwards.
 	AdaptTextCheck func(caddyfile string) string
+	// MaxAdaptBytes, when not 0, is the largest adapted config Adapt
+	// accepts from Caddy (issue #184 round 13): CaddyUI sets it for a
+	// non-admin's request, and a larger answer is refused as the text's
+	// own fault (IsCaddyfileRejected), not read in full.
+	MaxAdaptBytes int64
+	// SanitizeAdaptErrors, when set, keeps Caddy's internals out of the
+	// errors Adapt returns (SanitizeCaddyError): it is set on the clients
+	// that adapt text on a non-admin's behalf (T-0935).
+	SanitizeAdaptErrors bool
 }
 
 // New returns a Client configured to talk to adminURL. Pass empty strings for
@@ -298,11 +308,31 @@ type AdaptResult struct {
 
 // Adapt sends Caddyfile source to Caddy's /adapt endpoint and returns the JSON config
 // Caddy would run if that Caddyfile were loaded. Does NOT modify the live config.
+// caddyfileRejected is an Adapt error that is about the text itself — the
+// AdaptTextCheck refused it, it nests too deeply, or Caddy's adapter
+// answered 400 — rather than about reaching Caddy (issue #184 round 11).
+type caddyfileRejected struct{ msg string }
+
+func (e caddyfileRejected) Error() string { return e.msg }
+
+// IsCaddyfileRejected reports whether err, from Adapt, says the text
+// itself was refused; any other error may go away when tried again.
+func IsCaddyfileRejected(err error) bool {
+	var r caddyfileRejected
+	return errors.As(err, &r)
+}
+
 func (c *Client) Adapt(caddyfile string) (*AdaptResult, error) {
 	if c.AdaptTextCheck != nil {
 		if msg := c.AdaptTextCheck(caddyfile); msg != "" {
-			return nil, fmt.Errorf("%s", msg)
+			return nil, caddyfileRejected{msg}
 		}
+	}
+	// Issue #184 round 8: deeply nested text makes Caddy's adapter use
+	// memory that grows with tokens × depth; see MaxCaddyfileNestingDepth.
+	// Text the lexer cannot read is left for Caddy to reject.
+	if depth, ok := CaddyfileNestingDepth(caddyfile); ok && depth > MaxCaddyfileNestingDepth {
+		return nil, caddyfileRejected{fmt.Sprintf("the Caddyfile nests blocks %d levels deep; the limit is %d", depth, MaxCaddyfileNestingDepth)}
 	}
 	req, err := http.NewRequest(http.MethodPost, c.AdminURL+"/adapt", strings.NewReader(caddyfile))
 	if err != nil {
@@ -312,19 +342,59 @@ func (c *Client) Adapt(caddyfile string) (*AdaptResult, error) {
 	c.applyAuth(req)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		if c.SanitizeAdaptErrors {
+			// The error names the admin API's address; keep only how the
+			// request failed (the upgrade check tells a connection Caddy
+			// dropped mid-request from one it never accepted).
+			msg := "caddy adapt: Caddy could not be reached"
+			switch e := err.Error(); {
+			case strings.Contains(e, "EOF"):
+				msg += " (EOF)"
+			case strings.Contains(e, "connection reset"):
+				msg += " (connection reset)"
+			}
+			return nil, sanitizedError{msg, err}
+		}
 		return nil, fmt.Errorf("caddy adapt: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	var body []byte
+	if c.MaxAdaptBytes > 0 {
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, c.MaxAdaptBytes+1))
+		if int64(len(body)) > c.MaxAdaptBytes && resp.StatusCode < 300 {
+			return nil, caddyfileRejected{fmt.Sprintf("the configuration Caddy adapted the text to is larger than %d MiB; make the Caddyfile smaller", c.MaxAdaptBytes>>20)}
+		}
+	} else {
+		body, _ = io.ReadAll(resp.Body)
+	}
+	if resp.StatusCode >= 300 && c.SanitizeAdaptErrors {
+		body = []byte(SanitizeCaddyError(string(body)))
+	}
+	if resp.StatusCode == http.StatusBadRequest {
+		return nil, caddyfileRejected{"caddy rejected Caddyfile: " + strings.TrimSpace(string(body))}
+	}
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("caddy rejected Caddyfile: %s", strings.TrimSpace(string(body)))
 	}
 	var out AdaptResult
 	if err := json.Unmarshal(body, &out); err != nil {
+		if c.SanitizeAdaptErrors {
+			return nil, sanitizedError{"parse adapt response: Caddy's answer could not be read", err}
+		}
 		return nil, fmt.Errorf("parse adapt response: %w", err)
 	}
 	return &out, nil
 }
+
+// sanitizedError shows msg but keeps the underlying error for errors.Is
+// and errors.As, so callers still tell an unreachable Caddy apart.
+type sanitizedError struct {
+	msg string
+	err error
+}
+
+func (e sanitizedError) Error() string { return e.msg }
+func (e sanitizedError) Unwrap() error { return e.err }
 
 func (c *Client) send(method, path string, val any) error {
 	body, err := json.Marshal(val)
@@ -4605,17 +4675,37 @@ func buildForwardAuthHandler(p models.ProxyHost) map[string]any {
 
 // BuildWAFDirectives renders the SecLang for a profile's WAF choice: Coraza's
 // recommended base, optionally the OWASP Core Rule Set at the chosen paranoia
-// level, the engine mode, then the operator's own directives — last, so they can
-// tune or override what came before (SecRuleRemoveById and the like).
+// level, the engine mode, and the operator's own directives in two slots that
+// follow the CRS layout (REQUEST-900 before the rules, RESPONSE-999 after):
+//
+//   - PreDirectives go after crs-setup and before the rules are included.
+//     Coraza evaluates rules in declaration order within a phase, so a runtime
+//     exclusion (ctl:ruleRemoveById, ctl:ruleRemoveTargetById) or a CRS setting
+//     (setvar:tx.allowed_request_content_type…) must be declared before the rules
+//     it affects; written after them it is evaluated too late for every rule of
+//     its own phase or an earlier one, silently.
+//   - Directives go last: config-time changes (SecRuleRemoveById,
+//     SecRuleUpdateTargetById) act on rules already loaded, so they only work
+//     after the include.
 func BuildWAFDirectives(w *models.WAFSettings) string {
 	var b strings.Builder
 	b.WriteString("Include @coraza.conf-recommended\n")
+	pre := strings.TrimSpace(w.PreDirectives)
 	if w.CRS {
 		b.WriteString("Include @crs-setup.conf.example\n")
 		if w.Paranoia > 1 {
 			fmt.Fprintf(&b, "SecAction \"id:900000,phase:1,pass,t:none,nolog,setvar:tx.blocking_paranoia_level=%d\"\n", w.Paranoia)
 		}
+		if pre != "" {
+			b.WriteString(pre)
+			b.WriteString("\n")
+		}
 		b.WriteString("Include @owasp_crs/*.conf\n")
+	} else if pre != "" {
+		// No rule set to come before: the slot still precedes the engine line
+		// and the after-slot, so the relative order the operator chose holds.
+		b.WriteString(pre)
+		b.WriteString("\n")
 	}
 	if w.Mode == models.WAFModeBlock {
 		b.WriteString("SecRuleEngine On\n")
@@ -4655,4 +4745,40 @@ func (c *Client) HasWAFModule() (present, known bool) {
 		return false, true
 	}
 	return false, false
+}
+
+// maxSanitizedCaddyError is the most of a Caddy error SanitizeCaddyError
+// keeps.
+const maxSanitizedCaddyError = 600
+
+// goSourceRefRe matches what Caddy's internals look like in an error: a Go
+// source file with its line, and the module paths of a stack frame.
+var goSourceRefRe = regexp.MustCompile(`(?:[\w./@~+-]*/)?[\w.-]+\.go:\d+(?:\s*\+0x[0-9a-f]+)?|(?:github\.com|golang\.org|go\.uber\.org|google\.golang\.org)/[\w./@~+()*-]+`)
+
+// SanitizeCaddyError reduces an error body from Caddy's adapter to what a
+// non-admin may see (T-0935): the message, not Caddy's internals. A panic
+// (a goroutine dump) becomes a fixed message; otherwise only the first
+// line is kept, Go source references and module paths are cut out, and the
+// result is shortened.
+func SanitizeCaddyError(body string) string {
+	b := strings.TrimSpace(body)
+	// The admin API answers {"error": "..."}: read the message.
+	var wrapped struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal([]byte(b), &wrapped) == nil && wrapped.Error != "" {
+		b = wrapped.Error
+	}
+	lower := strings.ToLower(b)
+	if strings.Contains(lower, "goroutine ") || strings.Contains(lower, "panic") || strings.Contains(b, "runtime/debug") {
+		return "Caddy's Caddyfile adapter failed on this text (an internal error); change the text, or ask an administrator to check the Caddy logs"
+	}
+	if i := strings.IndexAny(b, "\r\n"); i >= 0 {
+		b = b[:i]
+	}
+	b = goSourceRefRe.ReplaceAllString(b, "…")
+	if len(b) > maxSanitizedCaddyError {
+		b = b[:maxSanitizedCaddyError] + "…"
+	}
+	return b
 }

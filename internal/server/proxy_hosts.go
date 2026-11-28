@@ -296,6 +296,13 @@ func (s *Server) toggleProxyHost(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
+		// Enabling a row is saving it live: the host claims apply.
+		if !host.Enabled {
+			if msg := s.tenantDomainClaimProblem(cu, host.ServerID, claimProxy, host.ID, host.DomainList()); msg != "" {
+				http.Error(w, msg, http.StatusConflict)
+				return
+			}
+		}
 	}
 	enabled, err := models.ToggleProxyHost(s.DB, id)
 	if err != nil {
@@ -365,6 +372,9 @@ func (s *Server) bulkToggleProxyHosts(w http.ResponseWriter, r *http.Request) {
 		}
 		// Ownership check: admin can toggle any, others only their own.
 		if !isAdmin && (!s.canManageOwned(cu, ph.OwnerID)) {
+			continue
+		}
+		if enabled && !ph.Enabled && s.tenantDomainClaimProblem(cu, ph.ServerID, claimProxy, ph.ID, ph.DomainList()) != "" {
 			continue
 		}
 		if ph.Enabled != enabled {
@@ -929,6 +939,9 @@ func (s *Server) bulkToggleRedirectionHosts(w http.ResponseWriter, r *http.Reque
 		if !isAdmin && (cu == nil || !s.canManageOwned(cu, rh.OwnerID)) {
 			continue
 		}
+		if enabled && !rh.Enabled && s.tenantDomainClaimProblem(cu, 0, claimRedirect, rh.ID, rh.DomainList()) != "" {
+			continue
+		}
 		if rh.Enabled != enabled {
 			rh.Enabled = enabled
 			if err := models.UpdateRedirectionHost(s.DB, rh); err != nil {
@@ -1045,6 +1058,12 @@ func (s *Server) toggleRedirectionHost(w http.ResponseWriter, r *http.Request) {
 		if err != nil || rh == nil || !s.canManageOwned(cu, rh.OwnerID) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
+		}
+		if !rh.Enabled {
+			if msg := s.tenantDomainClaimProblem(cu, 0, claimRedirect, rh.ID, rh.DomainList()); msg != "" {
+				http.Error(w, msg, http.StatusConflict)
+				return
+			}
 		}
 	}
 	enabled, err := models.ToggleRedirectionHost(s.DB, id)
@@ -2033,6 +2052,14 @@ func (s *Server) createProxyHost(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// Issue #184 round 8: a non-admin's oversized Advanced config is a form
+	// error that keeps what was typed, before any adapt.
+	if errMsg := s.advancedConfigSizeRefusal(r); errMsg != "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		s.renderProxyHostFormError(w, r, p, errMsg)
+		return
+	}
 	s.applyDNSFormSelection(p)
 	if errMsg := validateSSLFlags(p.SSLEnabled, p.SSLForced, p.CertificateID); errMsg != "" {
 		s.renderProxyHostFormError(w, r, p, errMsg)
@@ -2064,6 +2091,10 @@ func (s *Server) createProxyHost(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if conflict != "" {
 		s.renderProxyHostFormError(w, r, p, fmt.Sprintf("Domain %q is already in use by another proxy or redirect on this server. Each domain can only be claimed once — edit the existing entry or remove it before reusing the name.", conflict))
+		return
+	}
+	if msg := s.tenantDomainClaimProblem(s.currentUser(r), s.currentServerID(r), claimProxy, 0, p.DomainList()); msg != "" {
+		s.renderProxyHostFormError(w, r, p, msg)
 		return
 	}
 	// v2.7.8: refuse to save a proxy whose first hostname doesn't live in the
@@ -2098,6 +2129,10 @@ func (s *Server) createProxyHost(w http.ResponseWriter, r *http.Request) {
 	p.ExtraUpstreams = marshalExtraUpstreams(r)
 	deployTo := s.effectiveDeployTargets(s.currentServerID(r), parseDeployTo(r))
 	cu := s.currentUser(r)
+	if msg := s.pathMatcherError(r, p); msg != "" { // issue #184 review
+		s.renderProxyHostFormError(w, r, p, msg)
+		return
+	}
 	// SSRF guard (GHSA-r4wm-rgc5-q834): block non-admins from pointing the
 	// upstream (host, extra upstreams, or Host override) at loopback/link-local/
 	// internal management addresses such as the Caddy admin API.
@@ -2121,7 +2156,7 @@ func (s *Server) createProxyHost(w http.ResponseWriter, r *http.Request) {
 	}
 	// v2.42.1 (issue #74): refuse a host Caddy would not load instead of
 	// saving it and failing every later sync.
-	if errMsg := s.previewProxyHostValidate(s.currentServerID(r), p); errMsg != "" {
+	if errMsg := s.previewMessageFor(r, s.previewProxyHostValidate(s.currentServerID(r), p)); errMsg != "" {
 		s.renderProxyHostFormError(w, r, p, errMsg)
 		return
 	}
@@ -2222,6 +2257,14 @@ func (s *Server) updateProxyHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.ID = id
+	// Issue #184 round 8: a non-admin's oversized Advanced config is a form
+	// error that keeps what was typed, before any adapt.
+	if errMsg := s.advancedConfigSizeRefusal(r); errMsg != "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		s.renderProxyHostFormError(w, r, p, errMsg)
+		return
+	}
 	s.applyDNSFormSelection(p)
 	if errMsg := validateSSLFlags(p.SSLEnabled, p.SSLForced, p.CertificateID); errMsg != "" {
 		s.renderProxyHostFormError(w, r, p, errMsg)
@@ -2245,11 +2288,20 @@ func (s *Server) updateProxyHost(w http.ResponseWriter, r *http.Request) {
 	// proxy or redirect. excludeProxyID=p.ID lets the user save their own
 	// edit unchanged — only OTHER rows count as conflicts. Symmetric with the
 	// create path above; same rationale (Caddy resolves routes by hostname).
-	if conflict, err := models.DomainsConflict(s.DB, s.currentServerID(r), p.DomainList(), p.ID, 0); err != nil {
+	phServer, err := s.claimServerID(claimProxy, p.ID, s.currentServerID(r))
+	if err != nil {
+		s.renderProxyHostFormError(w, r, p, "Could not validate domains: "+err.Error())
+		return
+	}
+	if conflict, err := models.DomainsConflict(s.DB, phServer, p.DomainList(), p.ID, 0); err != nil {
 		s.renderProxyHostFormError(w, r, p, "Could not validate domains: "+err.Error())
 		return
 	} else if conflict != "" {
 		s.renderProxyHostFormError(w, r, p, fmt.Sprintf("Domain %q is already in use by another proxy or redirect on this server. Each domain can only be claimed once.", conflict))
+		return
+	}
+	if msg := s.tenantDomainClaimProblem(s.currentUser(r), phServer, claimProxy, p.ID, p.DomainList()); msg != "" {
+		s.renderProxyHostFormError(w, r, p, msg)
 		return
 	}
 	// v2.7.8: zone/hostname match check — same as create path. Editing path
@@ -2279,6 +2331,10 @@ func (s *Server) updateProxyHost(w http.ResponseWriter, r *http.Request) {
 	}
 	// Parse extra upstreams (Feature D).
 	p.ExtraUpstreams = marshalExtraUpstreams(r)
+	if msg := s.pathMatcherError(r, p); msg != "" { // issue #184 review
+		s.renderProxyHostFormError(w, r, p, msg)
+		return
+	}
 	// SSRF guard (GHSA-r4wm-rgc5-q834): re-validate on edit so a non-admin can't
 	// switch an existing host's upstream to an internal management address.
 	if msg := s.validateProxyUpstreamsForUser(cu, p); msg != "" {
@@ -2324,7 +2380,7 @@ func (s *Server) updateProxyHost(w http.ResponseWriter, r *http.Request) {
 	needCreate := p.DNSProvider != "" && p.DNSZoneID != "" && !p.DNSSkipRecord &&
 		(p.DNSRecordID == "" || providerChanged || profileChanged || zoneChanged || domainChanged || recordModeChanged)
 
-	if errMsg := s.previewProxyHostValidate(s.currentServerID(r), p); errMsg != "" { // v2.42.1 (issue #74)
+	if errMsg := s.previewMessageFor(r, s.previewProxyHostValidate(s.currentServerID(r), p)); errMsg != "" { // v2.42.1 (issue #74)
 		s.renderProxyHostFormError(w, r, p, errMsg)
 		return
 	}
@@ -2460,6 +2516,13 @@ func (s *Server) cloneProxyHost(w http.ResponseWriter, r *http.Request) {
 	var ownerID int64
 	if cu != nil {
 		ownerID = cu.ID
+	}
+	// Issue #184 review: a host saved before the Path matcher check existed
+	// may hold a matcher the check refuses; show the copy in the new-host
+	// form with the translated error so it can be fixed, not a raw 500.
+	if msg := s.pathMatcherError(r, &clone); msg != "" {
+		s.renderProxyHostFormError(w, r, &clone, msg)
+		return
 	}
 	newID, err := models.CreateProxyHost(s.DB, src.ServerID, ownerID, &clone)
 	if err != nil {
