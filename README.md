@@ -17,7 +17,7 @@ Travail en cours sur la traduction de CaddyUI
 
 - [Sécurité et connexion en français](https://github.com/X4Applegate/caddyui/pull/185) — catalogue français après la PR #147.
 - [Paramètres et mail de test SMTP](https://github.com/X4Applegate/caddyui/pull/186) — code, clés anglaises et tests.
-- [Version de test regroupée](https://github.com/Thibault-MTZ/caddyui/tree/validation-securite-smtp) — historique personnel, traduction française SMTP et essais sur les accents.
+- [Français des réglages SMTP](https://github.com/Thibault-MTZ/caddyui/tree/fr-notifications-smtp) — branche de travail pour la traduction.
 
 Mes notes et commits personnels sont principalement en français ; les contributions au projet d'origine sont préparées en anglais. Je m'aide d'outils d'IA, notamment pour la traduction et la préparation de code, que je relis et teste avant soumission. Une compilation ou un test réussi ne garantit pas tous les usages.
 
